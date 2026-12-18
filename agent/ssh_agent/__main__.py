@@ -24,6 +24,7 @@ import httpx
 from dotenv import load_dotenv
 
 from .handlers import Handlers
+from .http_utils import close_client, format_error
 from .keys import KeyPair
 from .skill import SkillBridge
 
@@ -77,46 +78,63 @@ def run() -> None:
     status = skill.check()
     if not status["ok"]:
         sys.exit(status["error"])
-    client = make_client()
-    if not key_path().exists():
-        backup = check(client.get("/api/agent/key-backup")).get("backup")
-        if backup:
-            sys.exit(f"本机没有 agent 私钥，但云端有备份。请先运行：uv run python -m ssh_agent restore-key")
-    keys = KeyPair.load_or_create(key_path())
-    handlers = Handlers(skill, keys)
+    client: httpx.Client | None = make_client()
+    try:
+        if not key_path().exists():
+            backup = check(client.get("/api/agent/key-backup")).get("backup")
+            if backup:
+                sys.exit(f"本机没有 agent 私钥，但云端有备份。请先运行：uv run python -m ssh_agent restore-key")
+        keys = KeyPair.load_or_create(key_path())
+        handlers = Handlers(skill, keys)
 
-    hello = check(client.post("/api/agent/hello", json={
-        "name": agent_name(), "hostname": socket.gethostname(), "version": VERSION, "public_key": keys.public_jwk}))
-    if not keys.matches(hello.get("public_key")):
-        sys.exit(f"云端登记的公钥与本机私钥 {key_path()} 不一致。请把首台电脑的私钥文件复制到这里后再启动。")
-    agent_id = hello["agent_id"]
-    log.info("agent %s 已连接 %s（ssh-skill: %s）", agent_name(), client.base_url, status["skill_dir"])
+        hello = check(client.post("/api/agent/hello", json={
+            "name": agent_name(), "hostname": socket.gethostname(), "version": VERSION, "public_key": keys.public_jwk}))
+        if not keys.matches(hello.get("public_key")):
+            sys.exit(f"云端登记的公钥与本机私钥 {key_path()} 不一致。请把首台电脑的私钥文件复制到这里后再启动。")
+        agent_id = hello["agent_id"]
+        log.info("agent %s 已连接 %s（ssh-skill: %s）", agent_name(), client.base_url, status["skill_dir"])
 
-    backoff = 1
-    fast = False  # 刚做完任务时让服务器短时间内更频繁地检查（常有连续操作）
-    while True:
-        try:
-            job = check(client.post("/api/agent/poll", json={"agent_id": agent_id, "fast": fast})).get("job")
-            backoff = 1
-            fast = bool(job)
-        except (httpx.HTTPError, RuntimeError) as e:
-            log.warning("轮询失败：%s，%ss 后重试", e, backoff)
-            time.sleep(backoff)
-            backoff = min(backoff * 2, 60)
-            continue
-        if not job:
-            continue
-
-        log.info("任务 #%s %s %s", job["id"], job["type"], job.get("alias") or "")
-        result, extra = handlers.handle(job)
-        log.info("任务 #%s %s", job["id"], "成功" if result.get("success") else f"失败：{result.get('error') or result.get('stderr', '')[:200]}")
-        for attempt in range(5):
+        backoff = 1
+        fast = False  # 刚做完任务时让服务器短时间内更频繁地检查（常有连续操作）
+        while True:
             try:
-                check(client.post(f"/api/agent/jobs/{job['id']}/result", json={"result": result, **extra}))
-                break
-            except (httpx.HTTPError, RuntimeError) as e:
-                log.warning("回传任务 #%s 失败：%s", job["id"], e)
-                time.sleep(2 ** attempt)
+                if client is None:
+                    client = make_client()
+                job = check(client.post("/api/agent/poll", json={"agent_id": agent_id, "fast": fast})).get("job")
+                backoff = 1
+                fast = bool(job)
+            except (httpx.HTTPError, RuntimeError, OSError) as e:
+                log.warning("轮询失败：%s，%ss 后重试", format_error(e), backoff)
+                if isinstance(e, (httpx.TransportError, OSError)):
+                    close_client(client)
+                    client = None
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+                continue
+            if not job:
+                continue
+
+            log.info("任务 #%s %s %s", job["id"], job["type"], job.get("alias") or "")
+            result, extra = handlers.handle(job)
+            log.info("任务 #%s %s", job["id"], "成功" if result.get("success") else f"失败：{result.get('error') or result.get('stderr', '')[:200]}")
+            max_attempts = 5
+            for attempt in range(max_attempts):
+                try:
+                    if client is None:
+                        client = make_client()
+                    check(client.post(f"/api/agent/jobs/{job['id']}/result", json={"result": result, **extra}))
+                    break
+                except (httpx.HTTPError, RuntimeError, OSError) as e:
+                    log.warning("回传任务 #%s 失败：%s", job["id"], format_error(e))
+                    if isinstance(e, (httpx.TransportError, OSError)):
+                        close_client(client)
+                        client = None
+                    if attempt < max_attempts - 1:
+                        time.sleep(2 ** attempt)
+                    else:
+                        log.warning("回传任务 #%s 已重试 %d 次仍失败，放弃本次回传", job["id"], max_attempts)
+    finally:
+        close_client(client)
 
 
 PLIST = """<?xml version="1.0" encoding="UTF-8"?>
@@ -172,21 +190,21 @@ def backup_key() -> None:
     if not key_path().exists():
         sys.exit(f"本机没有 agent 私钥：{key_path()}")
     keys = KeyPair.load_or_create(key_path())
-    client = make_client()
-    print("将用主密码加密 agent 私钥和连接凭证后上传到云端。主密码不会上传，忘记后无法恢复。")
-    env = {k: setting(k) for k in ("SSH_MANAGER_URL", "CF_ACCESS_CLIENT_ID", "CF_ACCESS_CLIENT_SECRET")}
-    backup = keys.export_backup(_ask_passphrase(confirm=True), env)
-    check(client.put("/api/agent/key-backup", json={"backup": backup}))
-    print("已备份到云端。")
+    with make_client() as client:
+        print("将用主密码加密 agent 私钥和连接凭证后上传到云端。主密码不会上传，忘记后无法恢复。")
+        env = {k: setting(k) for k in ("SSH_MANAGER_URL", "CF_ACCESS_CLIENT_ID", "CF_ACCESS_CLIENT_SECRET")}
+        backup = keys.export_backup(_ask_passphrase(confirm=True), env)
+        check(client.put("/api/agent/key-backup", json={"backup": backup}))
+        print("已备份到云端。")
 
 
 def restore_key() -> None:
-    client = make_client()
-    backup = check(client.get("/api/agent/key-backup")).get("backup")
-    if not backup:
-        sys.exit("云端没有 agent 私钥备份")
-    keys = KeyPair.restore_backup(backup, _ask_passphrase(confirm=False), key_path())
-    print(f"已恢复到 {key_path()}（公钥指纹匹配：{keys.public_jwk['n'] == backup.get('public_n')}）")
+    with make_client() as client:
+        backup = check(client.get("/api/agent/key-backup")).get("backup")
+        if not backup:
+            sys.exit("云端没有 agent 私钥备份")
+        keys = KeyPair.restore_backup(backup, _ask_passphrase(confirm=False), key_path())
+        print(f"已恢复到 {key_path()}（公钥指纹匹配：{keys.public_jwk['n'] == backup.get('public_n')}）")
 
 
 def main() -> None:
