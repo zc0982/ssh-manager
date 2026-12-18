@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 
 from .handlers import Handlers
+from .http_utils import format_error
 from .keys import KeyPair
 from .skill import SkillBridge
 
@@ -29,6 +30,27 @@ def fail(msg: str, hint: str = "") -> None:
     if hint:
         print(f"    → {hint}")
     sys.exit(1)
+
+
+def _request_json(action: str, req_fn, hint: str = "") -> object:
+    """发送设置向导请求并统一校验 HTTP 状态与 JSON 响应体。"""
+    try:
+        r = req_fn()
+    except httpx.HTTPError as e:
+        fail(f"{action}失败：{format_error(e)}", hint)
+    if r.status_code != 200:
+        detail = r.text[:300]
+        try:
+            body = r.json()
+            if isinstance(body, dict) and body.get("detail") is not None:
+                detail = str(body["detail"])
+        except ValueError:
+            pass
+        fail(f"{action}失败：HTTP {r.status_code} {detail}", hint)
+    try:
+        return r.json()
+    except ValueError as e:
+        fail(f"{action}失败：{format_error(e)}", hint)
 
 
 def ask_yes(question: str, default: bool = True) -> bool:
@@ -131,20 +153,20 @@ def run_setup(bundle_arg: str | None, key_path: Path, skill_dir: Path, agent_nam
 
     # 5. 连接云端并同步服务器
     step(5, total, "连接云端并同步所有服务器到本机 ~/.ssh/config")
-    client = httpx.Client(base_url=url, timeout=30, headers={
-        "CF-Access-Client-Id": env["CF_ACCESS_CLIENT_ID"], "CF-Access-Client-Secret": env["CF_ACCESS_CLIENT_SECRET"]})
-    try:
-        r = client.post("/api/agent/hello", json={"name": agent_name, "hostname": platform.node(),
-                                                   "version": "setup", "public_key": keys.public_jwk})
-        hello = r.json()
-    except (httpx.HTTPError, ValueError) as e:
-        fail(f"连接失败：{e}", "检查网络；如果返回的是登录页，说明 service token 已失效")
-    if r.status_code != 200:
-        fail(f"连接失败：HTTP {r.status_code} {hello.get('detail', '')}")
-    if not keys.matches(hello.get("public_key")):
-        fail("云端登记的公钥与备份的私钥不一致", "请确认设置文件来自同一个 SSH Manager")
-    ok("已连接云端")
-    servers = client.get("/api/agent/servers").json()
+    with httpx.Client(base_url=url, timeout=30, headers={
+        "CF-Access-Client-Id": env["CF_ACCESS_CLIENT_ID"], "CF-Access-Client-Secret": env["CF_ACCESS_CLIENT_SECRET"]}) as client:
+        hello = _request_json(
+            "连接",
+            lambda: client.post("/api/agent/hello", json={"name": agent_name, "hostname": platform.node(),
+                                                          "version": "setup", "public_key": keys.public_jwk}),
+            "检查网络；如果返回的是登录页，说明 service token 已失效",
+        )
+        if not isinstance(hello, dict) or not keys.matches(hello.get("public_key")):
+            fail("云端登记的公钥与备份的私钥不一致", "请确认设置文件来自同一个 SSH Manager")
+        ok("已连接云端")
+        servers = _request_json("获取服务器列表", lambda: client.get("/api/agent/servers"), "检查网络后重试")
+        if not isinstance(servers, list):
+            fail("获取服务器列表失败：响应格式不正确")
     handlers = Handlers(skill, keys)
     bad = []
     for s in servers:
